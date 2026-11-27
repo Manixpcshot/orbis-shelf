@@ -55,3 +55,12 @@ test('queue follows expected CDN redirects and saves only finished files', async
   assert.equal(queue.list()[0].state, 'done');
   assert.equal(requests, 2);
 });
+
+
+test('DLC heading can appear at the end of the previous wrapper', () => {
+  const html = '<div><div class="milasset"><h2>دانلود بازی</h2><a href="' + base +
+    'base.rar">1</a><h2>دانلود DLC</h2></div><div class="milasset"><table><tr><td>' +
+    '<a href="https://dl5.thesuperboffers.com/example/dlc.rar">1</a></td></tr></table></div></div>';
+  const groups = parseDownloads(html, 'https://www.p30day.ir/game-123.html');
+  assert.deepEqual(groups.map((entry) => entry.files[0].name), ['base.rar', 'dlc.rar']);
+});

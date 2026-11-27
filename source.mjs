@@ -10,9 +10,13 @@ const clean = (value) => value.replace(/\s+/g, ' ').trim();
 export function downloadUrl(value, base = origin) {
   try {
     const url = new URL(value, base);
+    const host = url.hostname;
+    const fileHost = /^dl[a-z0-9]+\.dlget\.ir$/.test(host) ||
+      /^dl[a-z0-9]+\.thesuperboffers\.com$/.test(host) ||
+      /^(dl2p30day\.112|dla-p30day\.113|dl5p30day\.115|p30daydld\.146)\.ir\.cdn\.ir$/.test(host) ||
+      /^edge\d+\.(112|113|115|146)\.ir\.cdn\.ir$/.test(host);
     if (url.protocol === 'https:' && !url.username && !url.password && !url.port &&
-        (url.hostname === 'dlget.ir' || url.hostname.endsWith('.dlget.ir') || /^[a-z0-9-]+-p30day\.113\.ir\.cdn\.ir$/i.test(url.hostname) || /^edge[0-9]+\.113\.ir\.cdn\.ir$/i.test(url.hostname)) &&
-        filePattern.test(url.pathname)) return url;
+        fileHost && filePattern.test(url.pathname)) return url;
   } catch { /* Ignore malformed links from the source. */ }
   return null;
 }
@@ -33,16 +37,27 @@ export function parseListing(html) {
     const categories = $(article).find('a[rel~="category"]').toArray()
       .map((node) => clean($(node).text()))
       .filter((name) => /^بازی .+ PS4$/.test(name));
-    return [{ id, title, url: url.href, cover: cover?.origin === origin ? cover.href : '', categories }];
+    const fallbackTitle = url.pathname.replace(/^\//, '').replace(/-ps4-\d+\.html$/i, '')
+      .replace(/-/g, ' ').toUpperCase();
+    const displayTitle = /بازی\s+برای PS4$/i.test(title)
+      ? title.replace(/بازی\s+برای PS4$/i, 'بازی ' + fallbackTitle + ' برای PS4') : title;
+    return [{ id, title: displayTitle, url: url.href, cover: cover?.origin === origin ? cover.href : '', categories }];
   });
 }
 
 export function parseDownloads(html, url) {
   const $ = load(html);
   const groups = [];
+  let previous;
+  let group;
+  let seen;
   for (const section of $('.milasset').toArray()) {
-    let group;
-    let seen;
+    // Some articles put a heading and its table in adjacent wrappers.
+    if (!group || group.files.length || section.parent !== previous?.parent) {
+      group = undefined;
+      seen = undefined;
+    }
+    previous = section;
     for (const node of $(section).find('h2, h3, h4, p, li, a[href]').toArray()) {
       const el = $(node);
       if (el.closest('.milasset').get(0) !== section) continue;
