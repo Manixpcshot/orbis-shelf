@@ -1,0 +1,166 @@
+name: Build and release Orbis Shelf
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release.yml']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: orbis-shelf-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Test the companion
+        run: |
+          npm ci --ignore-scripts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm test
+
+      - name: Install pinned build tools
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'orbis-tools'
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          Push-Location $root
+          try {
+            $archive = 'openorbis.tar.gz'
+            $url = 'https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz'
+            curl.exe --fail --location --silent --show-error --retry 4 --retry-all-errors --output $archive $url
+            if ($LASTEXITCODE -ne 0) { throw 'OpenOrbis download failed.' }
+            $expected = '3c7cd5bb593ca74fa1c13fd59f3938dc0fc07985167f7275063019e63abe4526'
+            if ((Get-FileHash -Algorithm SHA256 $archive).Hash -ne $expected) {
+              throw 'Unexpected OpenOrbis archive digest.'
+            }
+            tar.exe -xf $archive
+            if ($LASTEXITCODE -ne 0) { throw 'OpenOrbis extraction failed.' }
+            $zigArchive = npm pack @ryoppippi/zig-win32-x64@0.14.0-dev.2456 --silent
+            if ($LASTEXITCODE -ne 0) { throw 'Zig download failed.' }
+            tar.exe -xf $zigArchive
+            if ($LASTEXITCODE -ne 0) { throw 'Zig extraction failed.' }
+            "ORBIS_TOOLCHAIN=$root\OpenOrbis\PS4Toolchain" >> $env:GITHUB_ENV
+            "ORBIS_ZIG=$root\package\zig.exe" >> $env:GITHUB_ENV
+          } finally {
+            Pop-Location
+          }
+
+      - name: Build and validate the release files
+        id: build
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'orbis-build'
+          $dist = New-Item -ItemType Directory -Force -Path dist
+          ./ps4/build.ps1 -Toolchain $env:ORBIS_TOOLCHAIN -Zig $env:ORBIS_ZIG -OutputDirectory $stage
+          $pkg = Join-Path $stage 'Orbis-Shelf-PS4.pkg'
+          $env:DOTNET_ROLL_FORWARD = 'Major'
+          $pkgTool = Join-Path $env:ORBIS_TOOLCHAIN 'bin/windows/PkgTool.Core.exe'
+          & $pkgTool pkg_validate $pkg
+          if ($LASTEXITCODE -ne 0) { throw 'Package validation failed.' }
+          $verify = New-Item -ItemType Directory -Force -Path (Join-Path $stage 'verify')
+          & $pkgTool pkg_extract $pkg $verify.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Package extraction failed.' }
+          $built = (Get-FileHash (Join-Path $stage 'package/eboot.bin')).Hash
+          $extracted = (Get-FileHash (Join-Path $verify.FullName 'uroot/eboot.bin')).Hash
+          if ($built -ne $extracted) { throw 'The extracted eboot does not match the build.' }
+          Copy-Item -LiteralPath $pkg -Destination $dist.FullName
+
+          $files = @(
+            'README.md', 'LICENSE', 'package.json', 'package-lock.json', 'start-windows.cmd',
+            'server.mjs', 'source.mjs', 'queue.mjs', 'progress.js', 'style.css',
+            'probe.mjs', 'launcher.test.mjs', '.gitignore'
+          )
+          git archive --format=zip --prefix=orbis-shelf/ -o dist/Orbis-Shelf-Companion.zip HEAD @files
+          if ($LASTEXITCODE -ne 0) { throw 'Companion ZIP creation failed.' }
+
+          $names = @('Orbis-Shelf-PS4.pkg', 'Orbis-Shelf-Companion.zip')
+          $sums = foreach ($name in $names) {
+            $digest = (Get-FileHash -Algorithm SHA256 (Join-Path $dist.FullName $name)).Hash.ToLowerInvariant()
+            "$digest  $name"
+          }
+          $sums | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          $version = node -p 'require("./package.json").version'
+          "tag=v$version" >> $env:GITHUB_OUTPUT
+
+      - name: Store the build artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: orbis-shelf-release
+          path: dist/
+          if-no-files-found: error
+
+      - name: Publish the GitHub prerelease
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.build.outputs.tag }}
+        run: |
+          function Invoke-GitHub([string[]]$Command) {
+            $result = & gh @Command
+            if ($LASTEXITCODE -ne 0) { throw "GitHub CLI failed with exit code $LASTEXITCODE." }
+            return $result
+          }
+
+          $repo = "repos/$env:GITHUB_REPOSITORY"
+          $tag = $env:RELEASE_TAG
+          $query = '.[] | select(.tag_name == "' + $tag + '") | .id'
+          $matches = @(Invoke-GitHub @('api', "$repo/releases", '--paginate', '--jq', $query))
+          if ($matches.Count -gt 1) { throw "Multiple releases found for $tag." }
+
+          if ($matches.Count -eq 0) {
+            $release = Invoke-GitHub @(
+              'api', '--method', 'POST', "$repo/releases", '-f', "tag_name=$tag",
+              '-f', "target_commitish=$env:GITHUB_SHA", '-f', "name=Orbis Shelf $tag",
+              '-f', 'body=PS4 Homebrew preview. See README.md for USB setup. Physical console compatibility has not yet been verified.',
+              '-F', 'draft=true', '-F', 'prerelease=true'
+            ) | ConvertFrom-Json
+          } else {
+            $release = Invoke-GitHub @('api', "$repo/releases/$($matches[0])") | ConvertFrom-Json
+          }
+
+          $names = @('Orbis-Shelf-PS4.pkg', 'Orbis-Shelf-Companion.zip', 'SHA256SUMS.txt')
+          if (!$release.draft) {
+            foreach ($name in $names) {
+              if (!($release.assets | Where-Object { $_.name -eq $name -and $_.state -eq 'uploaded' -and $_.size -gt 0 })) {
+                throw "Published release $tag is missing $name. Use a new version to publish a new build."
+              }
+            }
+            Write-Host "Release $tag already has all assets."
+            exit 0
+          }
+
+          foreach ($name in $names) {
+            $path = Join-Path (Join-Path $PWD 'dist') $name
+            $existing = $release.assets | Where-Object name -eq $name
+            $digest = 'sha256:' + (Get-FileHash -Algorithm SHA256 $path).Hash.ToLowerInvariant()
+            if ($existing -and $existing.state -eq 'uploaded' -and $existing.digest -eq $digest) { continue }
+            if ($existing) {
+              Invoke-GitHub @('api', '--method', 'DELETE', "$repo/releases/assets/$($existing.id)") | Out-Null
+            }
+            $uploadUrl = "https://uploads.github.com/$repo/releases/$($release.id)/assets?name=$name"
+            $asset = Invoke-GitHub @(
+              'api', '--method', 'POST', $uploadUrl, '-H', 'Content-Type: application/octet-stream', '--input', $path
+            ) | ConvertFrom-Json
+            if ($asset.state -ne 'uploaded' -or $asset.size -ne (Get-Item -LiteralPath $path).Length -or $asset.digest -ne $digest) {
+              throw "GitHub did not confirm the expected bytes for $name."
+            }
+          }
+
+          $published = Invoke-GitHub @(
+            'api', '--method', 'PATCH', "$repo/releases/$($release.id)",
+            '-f', "target_commitish=$env:GITHUB_SHA", '-F', 'draft=false', '-F', 'prerelease=true'
+          ) | ConvertFrom-Json
+          if ($published.draft -or !$published.published_at) { throw 'The release was not published.' }
+          Write-Host $published.html_url
