@@ -1,16 +1,27 @@
 import { randomBytes } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { networkInterfaces } from 'node:os';
 import { resolve } from 'node:path';
 import { createQueue } from './queue.mjs';
 import { getCatalog, getDownloads } from './source.mjs';
 
-const token = randomBytes(18).toString('hex');
+const keyFile = resolve('.orbis-shelf.key');
+try {
+  await writeFile(keyFile, randomBytes(18).toString('hex'), { flag: 'wx', mode: 0o600 });
+} catch (error) {
+  if (error.code !== 'EEXIST') throw error;
+}
+const token = (await readFile(keyFile, 'utf8')).trim();
+if (!/^[a-f0-9]{36}$/.test(token)) throw new Error('Invalid Orbis Shelf key in ' + keyFile);
 const prefix = '/' + token;
 const port = Number(process.env.PORT || 8787);
 const lan = process.argv.includes('--lan');
 const root = resolve(process.env.DOWNLOAD_DIR || 'downloads');
+const lanAddresses = () => [...new Set(Object.values(networkInterfaces()).flat()
+  .filter((address) => address.family === 'IPv4' && !address.internal &&
+    /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|169\.254\.)/.test(address.address))
+  .map((entry) => entry.address))];
 const queue = createQueue(root);
 const style = await readFile(new URL('./style.css', import.meta.url));
 const progress = await readFile(new URL('./progress.js', import.meta.url));
@@ -59,7 +70,8 @@ function frame(title, body, tab = 'catalog') {
     '<header class="bar"><div class="wrap"><a class="brand" href="' + prefix + '/"><span class="mark">◈</span>' +
     '<span dir="ltr">ORBIS SHELF</span></a><nav><a class="' + (tab === 'catalog' ? 'active' : '') + '" href="' +
     prefix + '/">کتابخانه</a><a class="' + (tab === 'jobs' ? 'active' : '') + '" href="' + prefix +
-    '/jobs">دانلودها</a></nav></div></header><main class="wrap">' + body +
+    '/jobs">دانلودها</a>' + (lan ? '<a href="' + prefix + '/ps4">تنظیم PS4</a>' : '') +
+    '</nav></div></header><main class="wrap">' + body +
     '</main><footer class="wrap"><span>Orbis Shelf</span><span>منبع فهرست: P30Day</span></footer></body></html>';
 }
 
@@ -118,11 +130,12 @@ function jobRows() {
     '<small class="filename"><bdi>' + e(root) + '</bdi> / <bdi>' + e(job.folder) + '</bdi></small></section>').join('');
 }
 
-function reply(res, status, body, type = 'text/html; charset=utf-8') {
+function reply(res, status, body, type = 'text/html; charset=utf-8', headers = {}) {
   res.writeHead(status, {
     'Content-Type': type, 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
     'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY',
-    'Content-Security-Policy': "default-src 'self'; img-src 'self' https://www.p30day.ir; form-action 'self'; frame-ancestors 'none'"
+    'Content-Security-Policy': "default-src 'self'; img-src 'self' https://www.p30day.ir; form-action 'self'; frame-ancestors 'none'",
+    ...headers
   });
   res.end(body);
 }
@@ -140,6 +153,19 @@ const server = createServer(async (req, res) => {
   }
   try {
     if (req.method === 'GET') {
+      if (lan && path === '/ps4') {
+        const links = lanAddresses().map((ip) => '<li><a href="' + prefix + '/ps4/config?ip=' + ip +
+          '">دریافت orbis-shelf.url برای <bdi>' + ip + '</bdi></a></li>').join('');
+        return reply(res, 200, frame('تنظیم PS4', '<h1 class="page-title">تنظیم PS4</h1>' +
+          '<p>آدرس شبکهٔ مشترک با کنسول را انتخاب کنید و فایل را در ریشهٔ فلش USB کپی کنید.</p>' +
+          (links ? '<ul>' + links + '</ul>' : '<p class="notice">آدرس خصوصی شبکه پیدا نشد.</p>')));
+      }
+      if (lan && path === '/ps4/config') {
+        const address = url.searchParams.get('ip');
+        if (!lanAddresses().includes(address)) return reply(res, 404, 'Invalid LAN address');
+        return reply(res, 200, 'http://' + address + ':' + server.address().port + prefix + '/\n',
+          'text/plain; charset=utf-8', { 'Content-Disposition': 'attachment; filename="orbis-shelf.url"' });
+      }
       if (path === '/style.css') return reply(res, 200, style, 'text/css; charset=utf-8');
       if (path === '/progress.js') return reply(res, 200, progress, 'application/javascript; charset=utf-8');
       if (path === '/jobs/rows') return reply(res, 200, jobRows());
@@ -181,10 +207,8 @@ server.listen(port, lan ? '0.0.0.0' : '127.0.0.1', () => {
   const effective = server.address().port;
   console.log('Local: http://127.0.0.1:' + effective + prefix + '/');
   if (lan) {
-    for (const addresses of Object.values(networkInterfaces())) {
-      for (const address of addresses || []) {
-        if (address.family === 'IPv4' && !address.internal) console.log('LAN:   http://' + address.address + ':' + effective + prefix + '/');
-      }
+    for (const address of lanAddresses()) {
+      console.log('LAN:   http://' + address + ':' + effective + prefix + '/');
     }
   }
   console.log('Downloads:', root);
