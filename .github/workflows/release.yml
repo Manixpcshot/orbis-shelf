@@ -132,13 +132,28 @@ jobs:
 
           $names = @('Orbis-Shelf-PS4.pkg', 'Orbis-Shelf-Companion.zip', 'SHA256SUMS.txt')
           if (!$release.draft) {
-            foreach ($name in $names) {
-              if (!($release.assets | Where-Object { $_.name -eq $name -and $_.state -eq 'uploaded' -and $_.size -gt 0 })) {
-                throw "Published release $tag is missing $name. Use a new version to publish a new build."
-              }
+            $uploaded = @($release.assets | Where-Object { $_.name -in $names -and $_.state -eq 'uploaded' -and $_.size -gt 0 })
+            if ($uploaded.Count -eq $names.Count) {
+              Write-Host "Release $tag already has all assets."
+              exit 0
             }
-            Write-Host "Release $tag already has all assets."
-            exit 0
+            # Keep any binaries already published when completing a partial upload.
+            foreach ($asset in $uploaded | Where-Object name -ne 'SHA256SUMS.txt') {
+              $path = Join-Path 'dist' $asset.name
+              Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $path
+              $digest = 'sha256:' + (Get-FileHash -Algorithm SHA256 $path).Hash.ToLowerInvariant()
+              if ($digest -ne $asset.digest) { throw "Published asset digest mismatch for $($asset.name)." }
+            }
+            $sums = foreach ($name in $names | Where-Object { $_ -ne 'SHA256SUMS.txt' }) {
+              $digest = (Get-FileHash -Algorithm SHA256 (Join-Path 'dist' $name)).Hash.ToLowerInvariant()
+              "$digest  $name"
+            }
+            $sums | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+            $publishedSums = $uploaded | Where-Object name -eq 'SHA256SUMS.txt'
+            if ($publishedSums) {
+              $sumsDigest = 'sha256:' + (Get-FileHash -Algorithm SHA256 dist/SHA256SUMS.txt).Hash.ToLowerInvariant()
+              if ($sumsDigest -ne $publishedSums.digest) { throw 'Published checksums do not match the available binaries.' }
+            }
           }
 
           foreach ($name in $names) {
@@ -150,14 +165,17 @@ jobs:
               Invoke-GitHub @('api', '--method', 'DELETE', "$repo/releases/assets/$($existing.id)") | Out-Null
             }
             $uploadUrl = "https://uploads.github.com/$repo/releases/$($release.id)/assets?name=$name"
-            $asset = Invoke-GitHub @(
-              'api', '--method', 'POST', $uploadUrl, '-H', 'Content-Type: application/octet-stream', '--input', $path
-            ) | ConvertFrom-Json
+            $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+            $asset = Invoke-RestMethod -Method Post -Uri $uploadUrl -Headers $headers -ContentType 'application/octet-stream' -InFile $path
             if ($asset.state -ne 'uploaded' -or $asset.size -ne (Get-Item -LiteralPath $path).Length -or $asset.digest -ne $digest) {
               throw "GitHub did not confirm the expected bytes for $name."
             }
           }
 
+          if (!$release.draft) {
+            Write-Host "Completed the existing release $($release.html_url)."
+            exit 0
+          }
           $published = Invoke-GitHub @(
             'api', '--method', 'PATCH', "$repo/releases/$($release.id)",
             '-f', "target_commitish=$env:GITHUB_SHA", '-F', 'draft=false', '-F', 'prerelease=true'
