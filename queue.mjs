@@ -103,6 +103,14 @@ export function createQueue(root) {
 
   return {
     list: () => jobs.map(({ view }) => view).reverse(),
+    ready(folder) {
+      const job = jobs.find(({ view }) => view.folder === folder && view.state === 'done');
+      if (!job) return null;
+      const directory = resolve(root, folder);
+      const password = job.group.notes?.join(' ').match(/رمز(?:\s+فایل)?\s*[:：]\s*([\w.@+-]+)/)?.[1] || '';
+      return { directory, password, title: job.view.title,
+        files: job.group.files.map((file) => resolve(directory, localName(file.name))) };
+    },
     add(game, group) {
       const active = jobs.filter(({ view }) => ['waiting', 'running'].includes(view.state));
       const folder = game.id + '-' + group.id;

@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { networkInterfaces } from 'node:os';
 import { resolve } from 'node:path';
 import { createQueue } from './queue.mjs';
+import { createInstaller, privateIPv4, validConsole } from './install.mjs';
 import { getCatalog, getDownloads } from './source.mjs';
 
 const keyFile = resolve('.orbis-shelf.key');
@@ -18,11 +19,11 @@ const prefix = '/' + token;
 const port = Number(process.env.PORT || 8787);
 const lan = process.argv.includes('--lan');
 const root = resolve(process.env.DOWNLOAD_DIR || 'downloads');
-const lanAddresses = () => [...new Set(Object.values(networkInterfaces()).flat()
-  .filter((address) => address.family === 'IPv4' && !address.internal &&
-    /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|169\.254\.)/.test(address.address))
-  .map((entry) => entry.address))];
+const adapters = () => Object.values(networkInterfaces()).flat()
+  .filter((address) => address.family === 'IPv4' && !address.internal && privateIPv4(address.address));
+const lanAddresses = () => [...new Set(adapters().map((entry) => entry.address))];
 const queue = createQueue(root);
+const installer = createInstaller();
 const style = await readFile(new URL('./style.css', import.meta.url));
 const progress = await readFile(new URL('./progress.js', import.meta.url));
 const statuses = { waiting: 'در صف', running: 'در حال دانلود', done: 'تکمیل شد', error: 'خطا' };
@@ -127,7 +128,66 @@ function jobRows() {
     (job.file ? '<p class="filename" dir="ltr">' + e(job.file) + '</p>' : '') +
     (job.error ? '<p class="notice">دریافت متوقف شد. همین گروه را دوباره به صف اضافه کنید. <bdi>' +
       e(job.error) + '</bdi></p>' : '') +
-    '<small class="filename"><bdi>' + e(root) + '</bdi> / <bdi>' + e(job.folder) + '</bdi></small></section>').join('');
+    '<small class="filename"><bdi>' + e(root) + '</bdi> / <bdi>' + e(job.folder) + '</bdi></small>' +
+    (lan && job.state === 'done' ? '<p><a class="button primary" href="' + prefix + '/install/' +
+      job.folder + '">نصب روی PS4</a></p>' : '') + '</section>').join('');
+}
+
+function installRows(folder, input) {
+  const url = prefix + '/install/' + folder;
+  const setup = installer.get(folder);
+  if (setup?.state === 'preparing') {
+    return '<p class="notice" data-working>در حال بررسی و استخراج بسته‌ها روی کامپیوتر…</p>';
+  }
+  if (setup?.state !== 'ready') {
+    return (setup?.error ? '<p class="notice">' + e(setup.error) + '</p>' : '') +
+      '<form class="panel install-form" method="post" action="' + url + '/prepare">' +
+      '<label>رمز آرشیو، در صورت نیاز <input name="password" type="password" maxlength="128" value="' +
+      e(input.password) + '"></label><button class="button primary">آماده‌سازی فایل‌های PKG</button></form>';
+  }
+  const ips = lanAddresses();
+  const options = ips.map((ip) => '<option value="' + e(ip) + '"' +
+    (ip === setup.target?.pc ? ' selected' : '') + '>' + e(ip) + '</option>').join('');
+  const busy = setup.packages.some((item) => item.status === 'sending');
+  return setup.packages.map((item, index) => {
+    const caption = '<h2 dir="auto">' + e(item.name) + '</h2><small>' + fa(item.parts.length) +
+      ' فایل · ' + fa(Math.round(item.size / 1048576 * 10) / 10) + ' مگابایت</small>';
+    if (item.status === 'sending') {
+      return '<section class="panel" data-working>' + caption +
+        '<p>در انتظار Remote Package Installer. آن را حالا روی PS4 باز کنید.</p></section>';
+    }
+    if (item.status === 'sent') {
+      return '<section class="panel">' + caption + (item.taskId === -1
+        ? '<p>کنسول اعلام کرد که این بسته از قبل نصب شده است.</p>'
+        : '<p>کنسول درخواست نصب را پذیرفت. وضعیت نهایی را در اعلان‌های PS4 ببینید.</p>') + '</section>';
+    }
+    return '<section class="panel">' + caption + (item.error ? '<p class="notice">' + e(item.error) + '</p>' : '') +
+      (!busy && options ? '<form class="install-form" method="post" action="' + url + '/send">' +
+        '<input type="hidden" name="package" value="' + index + '">' +
+        '<label>آدرس IP کنسول <input name="ps4" placeholder="192.168.1.20" required maxlength="15" dir="ltr" value="' +
+        e(setup.target?.ps4) + '"></label>' +
+        '<label>آدرس کامپیوتر <select name="pc" dir="ltr">' + options + '</select></label>' +
+        '<button class="button primary">ارسال برای نصب</button></form>' : '') + '</section>';
+  }).join('');
+}
+
+function installPage(folder, input, error = '') {
+  return frame('نصب روی PS4', '<a class="back" href="' + prefix + '/jobs">بازگشت به دانلودها</a>' +
+    '<h1>نصب روی PS4</h1><p dir="auto">' + e(titleFor(input.title)) + '</p>' +
+    '<p>بعد از ارسال درخواست، Remote Package Installer را روی کنسول باز کنید. لانچر تا حدود یک دقیقه منتظر اتصال می‌ماند. کامپیوتر را تا پایان نصب روشن نگه دارید.</p>' +
+    (error ? '<p class="notice">' + e(error) + '</p>' : '') +
+    '<div id="jobs" data-install-monitor data-endpoint="' + prefix + '/install/' + folder + '/rows">' +
+    installRows(folder, input) + '</div><script src="' + prefix + '/progress.js" defer></script>', 'jobs');
+}
+
+async function formFields(req) {
+  let body = '';
+  req.setEncoding('utf8');
+  for await (const chunk of req) {
+    body += chunk;
+    if (body.length > 2048) throw new Error('فرم نصب بیش از حد بزرگ است.');
+  }
+  return new URLSearchParams(body);
 }
 
 function reply(res, status, body, type = 'text/html; charset=utf-8', headers = {}) {
@@ -142,6 +202,8 @@ function reply(res, status, body, type = 'text/html; charset=utf-8', headers = {
 
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
+  const transfer = /^\/transfer\/([a-f0-9]{40})\.pkg$/.exec(url.pathname);
+  if (lan && transfer) return installer.serve(req, res, transfer[1]);
   if (url.pathname !== prefix && !url.pathname.startsWith(prefix + '/')) {
     return reply(res, 404, 'Orbis Shelf — open the URL printed in the terminal.', 'text/plain; charset=utf-8');
   }
@@ -152,6 +214,33 @@ const server = createServer(async (req, res) => {
     return reply(res, 403, 'Invalid origin');
   }
   try {
+    const installRoute = lan && /^\/install\/(\d+-\d+)(?:\/(rows|prepare|send))?$/.exec(path);
+    if (installRoute) {
+      const [, folder, action] = installRoute;
+      const input = queue.ready(folder);
+      if (!input) return reply(res, 404, frame('نصب روی PS4', '<p class="notice">گروه دانلودشده پیدا نشد. اگر برنامه را بسته بودید، همان گروه را دوباره به صف اضافه کنید.</p>'));
+      if (req.method === 'GET' && action === 'rows') return reply(res, 200, installRows(folder, input));
+      if (req.method === 'GET' && !action) return reply(res, 200, installPage(folder, input));
+      if (req.method !== 'POST' || !['prepare', 'send'].includes(action)) return reply(res, 405, 'Method not allowed');
+      try {
+        const form = await formFields(req);
+        if (action === 'prepare') {
+          installer.prepare(folder, input, (form.get('password') || '').slice(0, 128));
+        } else {
+          const pc = form.get('pc');
+          const ps4 = (form.get('ps4') || '').trim();
+          const adapter = adapters().find((entry) => entry.address === pc);
+          if (!validConsole(ps4, adapter)) throw new Error('آدرس PS4 باید در همان زیرشبکهٔ آدرس انتخاب‌شدهٔ کامپیوتر باشد.');
+          const index = form.get('package');
+          if (!index || !/^\d{1,4}$/.test(index)) throw new Error('بستهٔ نصب معتبر نیست.');
+          installer.send(folder, Number(index), ps4, 'http://' + pc + ':' + server.address().port);
+        }
+        res.writeHead(303, { Location: prefix + '/install/' + folder });
+        return res.end();
+      } catch (error) {
+        return reply(res, 400, installPage(folder, input, error.message));
+      }
+    }
     if (req.method === 'GET') {
       if (lan && path === '/ps4') {
         const links = lanAddresses().map((ip) => '<li><a href="' + prefix + '/ps4/config?ip=' + ip +

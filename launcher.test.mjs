@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import test from 'node:test';
 import { parseListing, parseDownloads, downloadUrl } from './source.mjs';
 import { createQueue } from './queue.mjs';
+import { createInstaller, getRange, validConsole } from './install.mjs';
 
 const game = { id: '123', title: 'Test game' };
 const base = 'https://dla.dlget.ir/games/';
@@ -63,4 +66,62 @@ test('DLC heading can appear at the end of the previous wrapper', () => {
     '<a href="https://dl5.thesuperboffers.com/example/dlc.rar">1</a></td></tr></table></div></div>';
   const groups = parseDownloads(html, 'https://www.p30day.ir/game-123.html');
   assert.deepEqual(groups.map((entry) => entry.files[0].name), ['base.rar', 'dlc.rar']);
+});
+
+test('install only accepts an address on the selected private subnet', () => {
+  const adapter = { address: '192.168.1.5', netmask: '255.255.255.0' };
+  assert.equal(validConsole('192.168.1.90', adapter), true);
+  for (const address of ['192.168.1.5', '192.168.1.0', '192.168.1.255', '192.168.2.9',
+    '127.0.0.1', '8.8.8.8', '192.168.1.9:12800', '192.168.1.9/example']) {
+    assert.equal(validConsole(address, adapter), false, address);
+  }
+});
+
+test('install streams a multipart package in order with HTTP Range support', async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), 'orbis-install-test-'));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const first = join(folder, 'demo_0.pkg');
+  const second = join(folder, 'demo_1.pkg');
+  await writeFile(first, Buffer.from('7f434e5401020304', 'hex'));
+  await writeFile(second, Buffer.from('05060708', 'hex'));
+  const installer = createInstaller();
+  const service = createServer((req, res) => {
+    const id = /^\/transfer\/([a-f0-9]{40})\.pkg$/.exec(req.url)?.[1];
+    void installer.serve(req, res, id);
+  });
+  service.listen(0, '127.0.0.1');
+  t.after(() => new Promise((done) => service.close(done)));
+  await once(service, 'listening');
+  const origin = 'http://127.0.0.1:' + service.address().port;
+  const fetchOriginal = globalThis.fetch;
+  let received;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(url, 'http://127.0.0.1:12800/api/install');
+    received = JSON.parse(options.body);
+    return Response.json({ status: 'success', task_id: 23 });
+  });
+  const preparation = installer.prepare('test', { directory: folder, files: [second, first] }, '');
+  const deadline = Date.now() + 3000;
+  while (preparation.state === 'preparing' && Date.now() < deadline) await wait(10);
+  assert.equal(preparation.state, 'ready');
+  assert.equal(preparation.packages.length, 1);
+  installer.send('test', 0, '127.0.0.1', origin);
+  await wait(20);
+  assert.equal(preparation.packages[0].taskId, 23);
+  assert.equal(received.type, 'direct');
+  assert.equal(received.packages.length, 2);
+  const head = await fetchOriginal(received.packages[0], { method: 'HEAD' });
+  assert.equal(head.status, 200);
+  assert.equal(head.headers.get('content-length'), '8');
+  const response = await fetchOriginal(received.packages[0], { headers: { Range: 'bytes=0-3' } });
+  assert.equal(response.status, 206);
+  assert.equal(response.headers.get('content-range'), 'bytes 0-3/8');
+  assert.equal(Buffer.from(await response.arrayBuffer()).toString('hex'), '7f434e54');
+  const last = await fetchOriginal(received.packages[1]);
+  assert.equal(Buffer.from(await last.arrayBuffer()).toString('hex'), '05060708');
+  const invalid = await fetchOriginal(received.packages[0], { headers: { Range: 'bytes=100-' } });
+  assert.equal(invalid.status, 416);
+  assert.equal(invalid.headers.get('content-range'), 'bytes */8');
+  assert.deepEqual(getRange('bytes=-2', 8), { start: 6, end: 7 });
+  assert.equal(getRange('bytes=0-1,3-4', 8), null);
 });

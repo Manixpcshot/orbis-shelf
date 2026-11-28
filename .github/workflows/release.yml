@@ -79,7 +79,7 @@ jobs:
 
           $files = @(
             'README.md', 'LICENSE', 'package.json', 'package-lock.json', 'start-windows.cmd',
-            'server.mjs', 'source.mjs', 'queue.mjs', 'progress.js', 'style.css',
+            'server.mjs', 'source.mjs', 'queue.mjs', 'install.mjs', 'progress.js', 'style.css',
             'probe.mjs', 'launcher.test.mjs', '.gitignore'
           )
           git archive --format=zip --prefix=orbis-shelf/ -o dist/Orbis-Shelf-Companion.zip HEAD @files
@@ -123,7 +123,7 @@ jobs:
             $release = Invoke-GitHub @(
               'api', '--method', 'POST', "$repo/releases", '-f', "tag_name=$tag",
               '-f', "target_commitish=$env:GITHUB_SHA", '-f', "name=Orbis Shelf $tag",
-              '-f', 'body=PS4 Homebrew preview. See README.md for USB setup. Physical console compatibility has not yet been verified.',
+              '-f', 'body=PS4 Homebrew preview. See README.md for USB setup and LAN installation with Remote Package Installer. Physical console compatibility has not yet been verified.',
               '-F', 'draft=true', '-F', 'prerelease=true'
             ) | ConvertFrom-Json
           } else {

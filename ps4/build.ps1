@@ -16,7 +16,7 @@ function Invoke-BuildTool([string]$Program, [string[]]$Arguments) {
 
 $id = 'ORBS00001'
 $contentId = "IV0000-${id}_00-ORBISSHELF000000"
-$version = '01.00'
+$version = '01.01'
 $bin = Join-Path $Toolchain 'bin/windows'
 $pkgTool = Join-Path $bin 'PkgTool.Core.exe'
 $stage = Join-Path $OutputDirectory 'package'
